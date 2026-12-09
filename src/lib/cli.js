@@ -9,7 +9,8 @@ export function parseCommandLineArgs(argv) {
     skipPlaces: false,
     saveCsv: false,
     nominatimDelay: 1000,
-    test: false
+    test: false,
+    dryRun: false
   };
 
   for (let i = 2; i < argv.length; i++) {
@@ -22,6 +23,8 @@ export function parseCommandLineArgs(argv) {
       i++;
     } else if (argv[i] === '--test') {
       options.test = true;
+    } else if (argv[i] === '--dry-run') {
+      options.dryRun = true;
     }
   }
 

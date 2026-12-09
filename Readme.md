@@ -45,6 +45,20 @@ Try it now: [NTRIP Mount Point Finder](https://danielmroczek.github.io/nearest-m
 - Make
 - No additional npm dependencies required
 
+## 🔧 CLI options
+
+```bash
+# Fetch mount points from all configured networks and save them
+node ./src/getMountsFromNetworks.js
+
+# Limit the run to a single network
+node ./src/getMountsFromNetworks.js --network=RTK2Go
+
+# Check connectivity and parsing without writing any files
+make dry-run
+node ./src/getMountsFromNetworks.js --dry-run
+```
+
 ## 📝 Note
 
 This tool works with multiple NTRIP Caster networks including Polish ASG-EUPOS and global RTK2Go. Mount point data is stored locally in JSON format.
