@@ -15,13 +15,7 @@ export async function processMountPoints(network, options) {
   const outputPath = path.join(options.mountsDir, `${safeFilename}.json`);
 
   try {
-    // Add common headers for NTRIP requests
-    const requestHeaders = {
-      "Ntrip-Version": "Ntrip/2.0",
-      "User-Agent": "NtripCaster/1.0",
-    };
-
-    const { data, timestamp } = await fetchNtripV1(url, requestHeaders);
+    const { data, timestamp } = await fetchNtripV1(url);
 
     // Save the raw data file if the flag is set
     if (options.saveCsv) {

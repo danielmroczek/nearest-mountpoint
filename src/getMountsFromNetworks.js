@@ -39,10 +39,7 @@ function showDryRunResults(network, mountPoints) {
 }
 
 async function fetchNetworkForDryRun(network) {
-  const { data } = await fetchUrl(network.url, {
-    "Ntrip-Version": "Ntrip/2.0",
-    "User-Agent": "NtripCaster/1.0",
-  });
+  const { data } = await fetchUrl(network.url);
   return parseNtripSourceTable(data, network.name).streams;
 }
 

@@ -63,6 +63,8 @@ node ./src/getMountsFromNetworks.js --dry-run
 
 This tool works with multiple NTRIP Caster networks including Polish ASG-EUPOS and global RTK2Go. Mount point data is stored locally in JSON format.
 
+Source tables are requested the way NTRIP caster networks serve them: an HTTP/0.9-style NTRIP v1 request (`GET / HTTP/1.0`, response status line without an HTTP version, e.g. `SOURCETABLE 200 OK`). No `Ntrip-Version` header is sent, because some casters (e.g. RTK2Go) reject it with `400 Bad Request`.
+
 The application can be easily extended to work with different Caster networks by adding a new network configuration and corresponding mount point data file.
 
 ## 📄 License

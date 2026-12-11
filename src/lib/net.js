@@ -3,6 +3,11 @@ import https from 'https';
 import net from 'net';
 
 /**
+ * NTRIP casters expect the User-Agent to start with "NTRIP" (NTRIP v1 convention).
+ */
+export const NTRIP_USER_AGENT = 'NTRIP NearestMountpoint/1.0';
+
+/**
  * Fetches a URL using HTTP/HTTPS with headers.
  * @param {string} url - The URL to fetch.
  * @param {Object} [headers={}] - Optional headers to include in the request.
@@ -30,8 +35,95 @@ export async function fetchHttp(url, headers = {}) {
   });
 }
 
+function getHeader(headers, name) {
+  const key = Object.keys(headers).find(k => k.toLowerCase() === name.toLowerCase());
+  return key === undefined ? undefined : headers[key];
+}
+
+function hasHeader(headers, name) {
+  return getHeader(headers, name) !== undefined;
+}
+
+function deleteHeader(headers, name) {
+  for (const key of Object.keys(headers)) {
+    if (key.toLowerCase() === name.toLowerCase()) delete headers[key];
+  }
+}
+
 /**
- * Fetches a URL using NTRIP v1 protocol (HTTP/1.0 request, parses NTRIP headers).
+ * NTRIP v1 casters respond in a HTTP/0.9-like fashion: the status line is
+ * e.g. "SOURCETABLE 200 OK" instead of "HTTP/1.0 200 OK", or is omitted
+ * entirely with the source table used as the body.
+ * @param {string} line
+ * @returns {number|null} HTTP-like status code, or null when the line is not a status line
+ */
+function parseStatusLine(line) {
+  const match = line.match(/^(?:HTTP\/\d(?:\.\d)?\s+)?(?:[A-Za-z][\w-]*\s+)?(\d{3})\b/);
+  if (match) return parseInt(match[1], 10);
+  if (/^(?:ERROR|UNAUTHORIZED|BAD\s+REQUEST)\b/i.test(line)) return 400;
+  return null;
+}
+
+function decodeChunked(buffer) {
+  const chunks = [];
+  let offset = 0;
+
+  while (offset < buffer.length) {
+    const lineEnd = buffer.indexOf('\r\n', offset);
+    if (lineEnd === -1) break;
+
+    const size = parseInt(buffer.subarray(offset, lineEnd).toString('ascii').split(';')[0].trim(), 16);
+    if (!Number.isFinite(size) || size <= 0) break;
+
+    const start = lineEnd + 2;
+    chunks.push(buffer.subarray(start, start + size));
+    offset = start + size + 2;
+  }
+
+  return Buffer.concat(chunks);
+}
+
+function parseNtripResponse(buffer) {
+  const firstLineEnd = buffer.indexOf('\r\n');
+  const firstLine = (firstLineEnd === -1 ? buffer : buffer.subarray(0, firstLineEnd)).toString('utf8');
+  const statusCode = parseStatusLine(firstLine);
+
+  if (statusCode === null) {
+    // Plain HTTP/0.9 response: everything received is the source table.
+    return { statusCode: null, statusLine: '', headers: {}, body: buffer.toString('utf8') };
+  }
+
+  const headerEnd = buffer.indexOf('\r\n\r\n');
+  const headerBlock = (headerEnd === -1 ? buffer.subarray(firstLineEnd + 2) : buffer.subarray(0, headerEnd)).toString('utf8');
+  let body = headerEnd === -1 ? Buffer.alloc(0) : buffer.subarray(headerEnd + 4);
+
+  const headers = {};
+  const [statusLine, ...headerLines] = headerBlock.split('\r\n');
+  for (const line of headerLines) {
+    const idx = line.indexOf(':');
+    if (idx > 0) {
+      headers[line.slice(0, idx).trim()] = line.slice(idx + 1).trim();
+    }
+  }
+
+  const transferEncoding = getHeader(headers, 'Transfer-Encoding');
+  if (transferEncoding && /chunked/i.test(transferEncoding)) {
+    body = decodeChunked(body);
+  } else {
+    const contentLength = parseInt(getHeader(headers, 'Content-Length'), 10);
+    if (Number.isFinite(contentLength) && contentLength >= 0 && body.length > contentLength) {
+      body = body.subarray(0, contentLength);
+    }
+  }
+
+  return { statusCode, statusLine, headers, body: body.toString('utf8') };
+}
+
+/**
+ * Fetches an NTRIP source table using the HTTP/0.9-style protocol used by
+ * NTRIP v1 (HTTP/1.0 request, status line without HTTP version).
+ * The Ntrip-Version header is deliberately not sent: some casters (e.g. RTK2Go)
+ * reject it with 400 Bad Request when serving a source table this way.
  * Only supports HTTP (not HTTPS).
  * @param {string} url - The URL to fetch.
  * @param {Object} [headers={}] - Optional headers to include in the request.
@@ -41,12 +133,54 @@ export async function fetchHttp(url, headers = {}) {
 export async function fetchNtripV1(url, headers = {}, options = {}) {
   const retries = options.retries ?? 3;
   const retryIntervalMs = options.retryIntervalMs ?? 3000;
+  const timeoutMs = options.timeoutMs || 5000;
 
-  const attemptFetch = async (attempt = 1) => {
-    return await new Promise((resolve, reject) => {
+  const attemptFetch = (attempt = 1) =>
+    new Promise((resolve, reject) => {
       let settled = false;
-      let rawData = '';
       let client;
+      const chunks = [];
+
+      const failAndRetry = (err) => {
+        if (attempt < retries) {
+          console.warn(`NTRIP fetch attempt ${attempt} failed, retrying...: ${err.message}`);
+          setTimeout(() => {
+            attemptFetch(attempt + 1).then(resolve, reject);
+          }, retryIntervalMs);
+        } else {
+          reject(err);
+        }
+      };
+
+      const finalize = () => {
+        if (settled) return;
+        settled = true;
+        client.destroy();
+
+        const buffer = Buffer.concat(chunks);
+        if (buffer.length === 0) {
+          failAndRetry(new Error('Empty response'));
+          return;
+        }
+
+        try {
+          const { statusCode, statusLine, headers: responseHeaders, body } = parseNtripResponse(buffer);
+
+          if (statusCode !== null && (statusCode < 200 || statusCode >= 300)) {
+            const suffix = statusLine ? ` (${statusLine})` : '';
+            failAndRetry(new Error(`statusCode=${statusCode}${suffix}`));
+            return;
+          }
+
+          const dateHeader = getHeader(responseHeaders, 'Date');
+          const parsedDate = dateHeader ? new Date(dateHeader) : null;
+          const timestamp = parsedDate && !isNaN(parsedDate) ? parsedDate.toISOString() : new Date().toISOString();
+
+          resolve({ data: body, timestamp, headers: responseHeaders });
+        } catch (err) {
+          failAndRetry(err);
+        }
+      };
 
       try {
         const { hostname, port, pathname, search, protocol } = new URL(url);
@@ -55,100 +189,53 @@ export async function fetchNtripV1(url, headers = {}, options = {}) {
           return reject(new Error('HTTPS protocol is not supported in NTRIP v1 mode'));
         }
 
-        const targetPort = port || 80;
-        const path = `${pathname || '/'}${search || ''}`;
+        const requestPath = `${pathname || '/'}${search || ''}`;
+        const requestHeaders = { ...headers };
+        deleteHeader(requestHeaders, 'Ntrip-Version');
+        if (!hasHeader(requestHeaders, 'host')) {
+          requestHeaders.Host = port ? `${hostname}:${port}` : hostname;
+        }
+        if (!hasHeader(requestHeaders, 'user-agent')) {
+          requestHeaders['User-Agent'] = NTRIP_USER_AGENT;
+        }
+        if (!hasHeader(requestHeaders, 'accept')) {
+          requestHeaders.Accept = '*/*';
+        }
 
-        client = net.createConnection({
-          host: hostname,
-          port: targetPort
-        }, () => {
-          client.write(`GET ${path} HTTP/1.0\r\n`);
-          client.write(`Host: ${hostname}\r\n`);
-          for (const [key, value] of Object.entries(headers)) {
-            client.write(`${key}: ${value}\r\n`);
+        client = net.createConnection({ host: hostname, port: port || 80 }, () => {
+          // Send the request as a single write: some casters (e.g. RTK2Go) reset
+          // the connection when the request headers arrive in separate packets.
+          let request = `GET ${requestPath} HTTP/1.0\r\n`;
+          for (const [key, value] of Object.entries(requestHeaders)) {
+            request += `${key}: ${value}\r\n`;
           }
-          if (!Object.keys(headers).some(h => h.toLowerCase() === 'user-agent')) {
-            client.write('User-Agent: NTRIP client\r\n');
-          }
-          client.write('Accept: */*\r\n');
-          client.write('\r\n');
+          request += '\r\n';
+          client.write(request);
         });
 
-        const timeoutMs = options.timeoutMs || 5000;
         client.setTimeout(timeoutMs, () => {
-          if (!settled) {
+          if (settled) return;
+          if (chunks.length > 0) {
+            finalize();
+          } else {
             settled = true;
             client.destroy();
-
-            if (attempt < retries) {
-              console.warn(`NTRIP v1 fetch attempt ${attempt} timed out, retrying...`);
-              setTimeout(() => {
-                attemptFetch(attempt + 1).then(resolve).catch(reject);
-              }, retryIntervalMs);
-            } else {
-              reject(new Error('NTRIP fetch timed out'));
-            }
+            failAndRetry(new Error(`NTRIP fetch timed out after ${timeoutMs}ms`));
           }
         });
 
         client.on('data', chunk => {
-          rawData += chunk.toString('binary');
+          chunks.push(chunk);
         });
 
-        client.on('end', () => {
-          if (!settled) {
-            settled = true;
-            client.end();
-
-            const headerEnd = rawData.indexOf('\r\n\r\n');
-            let headersObj = {};
-            let body = rawData;
-
-            if (headerEnd !== -1) {
-              const headerStr = rawData.slice(0, headerEnd);
-              body = rawData.slice(headerEnd + 4);
-
-              const firstLine = headerStr.split('\r\n')[0];
-              if (firstLine.startsWith('HTTP/')) {
-                for (const line of headerStr.split('\r\n')) {
-                  const idx = line.indexOf(':');
-                  if (idx !== -1) {
-                    const key = line.slice(0, idx).trim();
-                    const value = line.slice(idx + 1).trim();
-                    headersObj[key] = value;
-                  }
-                }
-              }
-            }
-
-            let timestamp;
-            try {
-              timestamp = new Date(headersObj.Date).toISOString();
-            } catch {
-              timestamp = new Date().toISOString();
-            }
-
-            resolve({
-              data: body,
-              timestamp,
-              headers: headersObj
-            });
-          }
-        });
+        client.on('end', finalize);
+        client.on('close', finalize);
 
         client.on('error', err => {
           if (!settled) {
             settled = true;
             client.destroy();
-
-            if (attempt < retries) {
-              console.warn(`NTRIP v1 fetch attempt ${attempt} failed, retrying...: ${err.message}`);
-              setTimeout(() => {
-                attemptFetch(attempt + 1).then(resolve).catch(reject);
-              }, retryIntervalMs);
-            } else {
-              reject(err);
-            }
+            failAndRetry(err);
           }
         });
       } catch (err) {
@@ -159,30 +246,30 @@ export async function fetchNtripV1(url, headers = {}, options = {}) {
         }
       }
     });
-  };
 
   return attemptFetch(1);
 }
 
 /**
- * Fetches a URL using HTTP/HTTPS, falling back to NTRIP v1 if needed.
+ * Fetches a URL using the NTRIP (HTTP/0.9-style) protocol, falling back to HTTP/HTTPS if needed.
  * @param {string} url - The URL to fetch.
  * @param {Object} [headers={}] - Optional headers to include in the request.
  * @param {Object} [options={}] - Options object, e.g. {http09TimeoutMs: number}
  * @returns {Promise<{data: string, timestamp: string, headers?: Object}>}
  */
 export async function fetchUrl(url, headers = {}, options = {}) {
+  const requestHeaders = { 'User-Agent': NTRIP_USER_AGENT, ...headers };
   try {
     const timeoutMs = options.http09TimeoutMs || 5000;
     console.log(`Fetching URL (NTRIP v1): ${url}`);
-    return await fetchNtripV1(url, headers, {
+    return await fetchNtripV1(url, requestHeaders, {
       timeoutMs,
       retries: options.retries ?? 3,
       retryIntervalMs: options.retryIntervalMs ?? 3000
     });
   } catch (err) {
     console.warn(`NTRIP v1 fetch failed, trying HTTP/HTTPS: ${err.message}`);
-    return await fetchHttp(url, headers);
+    return await fetchHttp(url, requestHeaders);
   }
 }
 /**
