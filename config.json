@@ -24,6 +24,18 @@
       "url": "http://rtknet.pl:2101",
       "paid": true,
       "website": "https://gnss.net.pl/rtknet/"
+    },
+    {
+      "name": "VRSNet RTK (North)",
+      "url": "http://siec.vrsnet.pl:8081",
+      "paid": true,
+      "website": "http://vrsnet.pl"
+    },
+    {
+      "name": "VRSNet RTK (South)",
+      "url": "http://siec.vrsnet.pl:8082",
+      "paid": true,
+      "website": "http://vrsnet.pl"
     }
   ]
 }
