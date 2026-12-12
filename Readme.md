@@ -12,6 +12,7 @@ Try it now: [NTRIP Mount Point Finder](https://danielmroczek.github.io/nearest-m
 - 🌐 Support for multiple NTRIP networks:
   - ASG-EUPOS (Poland)
   - RTK2Go (Global)
+  - VRSNet RTK (Poland, single-station RTK: north and south casters)
   - Easily extendable to other networks
 - 🗺️ Finds the closest RTCM 3.2 mount point from selected network
 - 📋 One-click copy for mount point names
@@ -61,7 +62,7 @@ node ./src/getMountsFromNetworks.js --dry-run
 
 ## 📝 Note
 
-This tool works with multiple NTRIP Caster networks including Polish ASG-EUPOS and global RTK2Go. Mount point data is stored locally in JSON format.
+This tool works with multiple NTRIP Caster networks including Polish ASG-EUPOS, global RTK2Go and VRSNet RTK single-station casters. Mount point data is stored locally in JSON format. Only source tables that expose single base stations (RTK) are included, not network/VRS (RTN) solutions.
 
 Source tables are requested the way NTRIP caster networks serve them: an HTTP/0.9-style NTRIP v1 request (`GET / HTTP/1.0`, response status line without an HTTP version, e.g. `SOURCETABLE 200 OK`). No `Ntrip-Version` header is sent, because some casters (e.g. RTK2Go) reject it with `400 Bad Request`.
 
